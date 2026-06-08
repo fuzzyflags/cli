@@ -335,7 +335,10 @@ async fn write_pulled_config(path: &Path, force: bool, runner: Option<String>) -
 }
 
 async fn load_current_graph(runner: Option<String>) -> Result<runner::DesiredGraph> {
-    let temp_dir = std::env::temp_dir().join(format!("railway-config-pull-{}", std::process::id()));
+    let cwd = std::env::current_dir().context("Unable to get current directory")?;
+    let temp_dir = cwd
+        .join(".railway")
+        .join(format!(".config-pull-{}", std::process::id()));
     fs::create_dir_all(&temp_dir).context("Failed to create temporary Railway config directory")?;
     let temp_file = temp_dir.join("railway.ts");
     fs::write(&temp_file, railway_ts("import-placeholder"))
@@ -393,7 +396,15 @@ fn render_graph_as_railway_ts(graph: &runner::DesiredGraph) -> String {
     }) {
         imports.push("image");
     }
-    // Imported unknown secrets are preserved by default and omitted from generated source.
+    if graph.resources.iter().any(|resource| {
+        resource.variables.as_ref().is_some_and(|variables| {
+            variables
+                .values()
+                .any(|value| value.get("type").and_then(|value| value.as_str()) == Some("preserve"))
+        })
+    }) {
+        imports.push("preserve");
+    }
     if graph.resources.iter().any(|resource| {
         resource.r#type == "database" && resource.engine.as_deref() == Some("postgres")
     }) {
@@ -513,6 +524,13 @@ fn shared_github_sources(
         if let Some(repo) = resource
             .source
             .as_ref()
+            .filter(|source| {
+                source.get("branch").is_none()
+                    && source
+                        .get("rootDirectory")
+                        .and_then(|value| value.as_str())
+                        .is_none_or(|value| value.is_empty())
+            })
             .and_then(|source| source.get("repo"))
             .and_then(|value| value.as_str())
         {
@@ -606,7 +624,7 @@ fn render_variables(
         .into_iter()
         .filter_map(|(key, value)| {
             if value.get("type").and_then(|value| value.as_str()) == Some("preserve") {
-                return None;
+                return Some(format!("      {}: preserve(),", ts_key(key)));
             }
             if let Some(literal) = value.get("value").and_then(|value| value.as_str()) {
                 return Some(format!("      {}: {:?},", ts_key(key), literal));
@@ -729,7 +747,7 @@ fn render_replicas(value: &serde_json::Value) -> String {
             Some((region, config, replicas))
         })
         .collect::<Vec<_>>();
-    if active.len() == 1 {
+    if active.len() == 1 && active[0].0 == "us-west2" {
         return active[0].2.to_string();
     }
     render_regions(value)
@@ -773,6 +791,19 @@ fn render_networking(networking: Option<&serde_json::Value>, lines: &mut Vec<Str
     let mut remaining = networking.clone();
 
     remaining.remove("serviceDomains");
+    if let Some(tcp_proxies) = remaining.remove("tcpProxies") {
+        if let Some(proxies) = tcp_proxies
+            .as_object()
+            .filter(|proxies| !proxies.is_empty())
+        {
+            let rendered = proxies
+                .keys()
+                .map(|port| format!("{:?}", port))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("    tcp: [{rendered}],"));
+        }
+    }
 
     if let Some(custom_domains) = remaining.remove("customDomains") {
         if let Some(domains) = custom_domains
